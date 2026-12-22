@@ -5,6 +5,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from pii_gateway.main import GatewayState, create_app
+from pii_gateway.scrubber import PiiScrubber, ScrubSession
 
 
 def test_wire_redaction_and_restoration() -> None:
@@ -78,6 +79,15 @@ def test_verify_endpoint() -> None:
     response = TestClient(create_app()).post("/verify")
     assert response.status_code == 200
     assert response.json()["passed"] is True
+
+
+def test_phone_regex_handles_parenthesized_number() -> None:
+    session = ScrubSession()
+    scrubbed = PiiScrubber(use_presidio=False).scrub_text(
+        "Call (415) 555-0199", session
+    )
+    assert "(415) 555-0199" not in scrubbed
+    assert session.entity_counts.get("PHONE_NUMBER") == 1
 
 
 def test_multimodal_and_streaming_rejected_before_forwarding() -> None:
