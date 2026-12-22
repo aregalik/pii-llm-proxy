@@ -1,1 +1,1 @@
-"""Local PII redaction proxy for OpenAI-compatible LLM traffic."""
+"""Local PII redaction and agent control-plane proxy for OpenAI-compatible LLM traffic."""

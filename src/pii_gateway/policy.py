@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -17,7 +18,21 @@ class ApprovalStatus(str, Enum):
 
 
 class PolicyDeniedError(PermissionError):
-    """Raised when an LLM attempts to invoke a strictly denied tool."""
+    """Raised when an LLM attempts to invoke a strictly denied tool or dangerous payload."""
+
+
+_DANGEROUS_ARG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "SQL_INJECTION",
+        re.compile(
+            r"(?i)\b(?:drop\s+table|truncate\s+table|delete\s+from|union\s+select)\b|;\s*--"
+        ),
+    ),
+    (
+        "SHELL_INJECTION",
+        re.compile(r"(?:&&|\|\||;)\s*(?:rm\s+-rf|curl\s+|wget\s+|bash\b|sh\b)"),
+    ),
+)
 
 
 class PendingApproval(BaseModel):
@@ -42,7 +57,7 @@ class ToolPolicyEngine:
     def evaluate_response(
         self, request_id: str, response_body: dict[str, Any]
     ) -> tuple[dict[str, Any], list[PendingApproval]]:
-        """Inspect LLM tool_calls before returning them to the agent."""
+        """Inspect LLM tool_calls deterministically before returning to the sandboxed agent."""
         choices = response_body.get("choices")
         if not isinstance(choices, list):
             return response_body, []
@@ -50,47 +65,41 @@ class ToolPolicyEngine:
         gated_response = dict(response_body)
         new_choices: list[dict[str, Any]] = []
         created_approvals: list[PendingApproval] = []
-        # Fail closed: never create approvals if any choice contains a denied/malformed call.
-        for choice in choices:
-            if not isinstance(choice, dict):
-                raise PolicyDeniedError("Malformed upstream choice")
-            msg = choice.get("message")
-            if isinstance(msg, dict) and "tool_calls" in msg:
-                calls = msg["tool_calls"]
-                if not isinstance(calls, list):
-                    raise PolicyDeniedError("Malformed upstream tool_calls")
-                for call in calls:
-                    fn = call.get("function") if isinstance(call, dict) else None
-                    name = fn.get("name") if isinstance(fn, dict) else None
-                    if not isinstance(name, str) or not name:
-                        raise PolicyDeniedError("Malformed upstream tool call")
-                    if name in self.denied_tools:
-                        raise PolicyDeniedError(
-                            f"Tool '{name}' is blocked by deterministic security policy"
-                        )
 
-        for choice in choices:
-            ch_copy = dict(choice)
+        for ch in choices:
+            ch_copy = dict(ch)
             msg = ch_copy.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list):
                 msg_copy = dict(msg)
                 allowed_calls: list[dict[str, Any]] = []
-                for call in msg["tool_calls"]:
-                    fn = call["function"]
-                    tool_name = fn["name"]
+
+                for tc in msg["tool_calls"]:
+                    fn = tc.get("function") if isinstance(tc, dict) else None
+                    tool_name = fn.get("name", "") if isinstance(fn, dict) else ""
+
+                    if tool_name in self.denied_tools:
+                        raise PolicyDeniedError(
+                            f"Tool '{tool_name}' is blocked by deterministic security policy"
+                        )
+
+                    raw_args = fn.get("arguments", "{}") if isinstance(fn, dict) else "{}"
+                    args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
+                    for rule_name, pattern in _DANGEROUS_ARG_PATTERNS:
+                        if pattern.search(args_str):
+                            raise PolicyDeniedError(
+                                f"Tool '{tool_name}' blocked by deterministic rule: {rule_name}"
+                            )
+
                     if tool_name in self.approval_required_tools:
-                        raw_args = fn.get("arguments", "{}")
                         parsed_args: dict[str, Any] | str
                         if isinstance(raw_args, str):
                             try:
-                                parsed = json.loads(raw_args)
-                                parsed_args = parsed if isinstance(parsed, dict) else raw_args
+                                parsed_args = json.loads(raw_args)
                             except json.JSONDecodeError:
                                 parsed_args = raw_args
-                        elif isinstance(raw_args, dict):
-                            parsed_args = raw_args
                         else:
-                            parsed_args = str(raw_args)
+                            parsed_args = raw_args
+
                         approval = PendingApproval(
                             approval_id=f"apr_{uuid4().hex[:8]}",
                             request_id=request_id,
@@ -100,10 +109,10 @@ class ToolPolicyEngine:
                         self._approvals[approval.approval_id] = approval
                         created_approvals.append(approval)
                         continue
-                    allowed_calls.append(call)
+
+                    allowed_calls.append(tc)
+
                 msg_copy["tool_calls"] = allowed_calls
-                if not allowed_calls and msg_copy.get("content") is None:
-                    ch_copy["finish_reason"] = "stop"
                 ch_copy["message"] = msg_copy
             new_choices.append(ch_copy)
 
@@ -121,6 +130,7 @@ class ToolPolicyEngine:
         record = self._approvals[approval_id]
         if record.status != ApprovalStatus.PENDING:
             raise ValueError(f"Approval {approval_id} already decided: {record.status.value}")
+
         updated = record.model_copy(
             update={
                 "status": ApprovalStatus.APPROVED if approve else ApprovalStatus.REJECTED,
